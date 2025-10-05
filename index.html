@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>VR 좌/우 차등 모자이크 — 평면/곡면/원통</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui;}
+  #ui{
+    position:fixed;top:10px;left:10px;z-index:10;
+    background:rgba(20,20,20,.72);color:#eee;padding:12px 14px;border-radius:12px;backdrop-filter:blur(6px);
+    display:flex;gap:10px;align-items:center;flex-wrap:wrap;max-width:92vw;
+  }
+  #ui label{font-size:13px;opacity:.95}
+  #ui input[type="range"]{width:140px}
+  #note{position:fixed;bottom:10px;left:10px;z-index:10;color:#ccc;font-size:12px;opacity:.8}
+  button,input[type="file"],select,input[type="number"]{background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:8px;padding:6px 10px;cursor:pointer}
+  button:hover,input[type="file"]:hover,select:hover{background:#333}
+</style>
+</head>
+<body>
+  <div id="ui">
+    <label>동영상: <input id="file" type="file" accept="video/*"></label>
+    <label>스크린: 
+      <select id="screenType">
+        <option value="flat">Flat</option>
+        <option value="curved">Curved</option>
+        <option value="cylinder">Cylinder</option>
+      </select>
+    </label>
+    <label>거리/반지름(m): <input id="radius" type="number" step="0.1" value="3.0"></label>
+    <label>높이(m): <input id="height" type="number" step="0.1" value="2.0"></label>
+    <label>폭/호길이(m): <input id="width" type="number" step="0.1" value="4.0"></label>
+    <label>호각(°): <input id="arcDeg" type="number" step="1" value="120"></label>
+    <label>모자이크 눈:
+      <select id="mosaicEye">
+        <option value="right">오른쪽</option>
+        <option value="left">왼쪽</option>
+      </select>
+    </label>
+    <label>블록(px): <input id="block" type="range" min="2" max="24" step="1" value="4"><span id="blockVal">4</span></label>
+    <label>jitter: <input id="jitter" type="range" min="0" max="1" step="0.01" value="0.2"><span id="jitterVal">0.20</span></label>
+    <button id="applyGeom">스크린 업데이트</button>
+    <button id="playBtn">재생/일시정지</button>
+    <button id="resetBtn">초기화</button>
+  </div>
+  <div id="note">팁: Flat=평면, Curved=부분 원통, Cylinder=원통 내부. 업로드 후 테스트하세요.</div>
+
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
+    import { VRButton } from "https://unpkg.com/three@0.160.0/examples/jsm/webxr/VRButton.js";
+
+    const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:false });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.xr.enabled = true;
+    document.body.appendChild(renderer.domElement);
+    document.body.appendChild(VRButton.createButton(renderer));
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.01, 1000);
+    camera.position.set(0, 1.6, 0);
+
+    const video = document.createElement('video');
+    video.playsInline = true; video.muted = true; video.loop = true; video.crossOrigin = 'anonymous';
+    const videoTexture = new THREE.VideoTexture(video);
+    videoTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const pixelateShader = {
+      uniforms: {
+        map: { value: videoTexture },
+        blockSize: { value: 4.0 },
+        jitter: { value: 0.2 },
+        texSize: { value: new THREE.Vector2(1920,1080) },
+      },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+      fragmentShader: `
+        precision highp float;
+        uniform sampler2D map; uniform vec2 texSize; uniform float blockSize; uniform float jitter;
+        varying vec2 vUv;
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+        void main(){
+          vec2 pixel = vUv * texSize;
+          vec2 bIdx = floor(pixel / blockSize);
+          float h = hash(bIdx);
+          vec2 jitterOff = (vec2(fract(h*13.1), fract(h*7.7)) - 0.5) * (blockSize * jitter);
+          vec2 samplePx = (bIdx * blockSize + blockSize * 0.5) + jitterOff;
+          vec2 uv = samplePx / texSize;
+          gl_FragColor = texture2D(map, uv);
+        }
+      `
+    };
+    const mosaicMat = new THREE.ShaderMaterial({
+      uniforms: THREE.UniformsUtils.clone(pixelateShader.uniforms),
+      vertexShader: pixelateShader.vertexShader,
+      fragmentShader: pixelateShader.fragmentShader,
+      side: THREE.FrontSide
+    });
+    mosaicMat.uniforms.map.value = videoTexture;
+    const normalMat = new THREE.MeshBasicMaterial({ map: videoTexture, side: THREE.FrontSide });
+
+    let screenLeft=null, screenRight=null;
+    function clearScreens(){
+      [screenLeft,screenRight].forEach(m=>{ if(m){ scene.remove(m); m.geometry.dispose(); }});
+      screenLeft=screenRight=null;
+    }
+
+    function buildScreens({type, radius, width, height, arcDeg}){
+      clearScreens();
+      let geo;
+      if(type==='flat'){
+        geo = new THREE.PlaneGeometry(width, height, 1, 1);
+        screenLeft  = new THREE.Mesh(geo.clone(), normalMat);
+        screenRight = new THREE.Mesh(geo.clone(), mosaicMat);
+        [screenLeft,screenRight].forEach(m=>{
+          m.position.set(0,1.6,-radius); m.lookAt(0,1.6,0); m.material.side=THREE.FrontSide;
+        });
+      } else {
+        const thetaLen = THREE.MathUtils.degToRad(type==='curved' ? Math.min(Math.max(arcDeg,10),340) : Math.min(Math.max(arcDeg,30),360));
+        const thetaStart = -thetaLen/2;
+        geo = new THREE.CylinderGeometry(radius, radius, height, 192, 1, true, thetaStart, thetaLen);
+        screenLeft  = new THREE.Mesh(geo.clone(), normalMat);
+        screenRight = new THREE.Mesh(geo.clone(), mosaicMat);
+        [screenLeft,screenRight].forEach(m=>{
+          m.rotation.y = Math.PI; m.position.set(0,1.6,0); m.material.side = THREE.BackSide;
+        });
+      }
+      screenLeft.layers.set(1);
+      screenRight.layers.set(2);
+      scene.add(screenLeft, screenRight);
+    }
+    buildScreens({type:'flat', radius:3.0, width:4.0, height:2.0, arcDeg:120});
+
+    renderer.xr.addEventListener('sessionstart', ()=>{
+      const xrCam = renderer.xr.getCamera();
+      if (xrCam.isArrayCamera && xrCam.cameras.length>=2){
+        xrCam.cameras[0].layers.enable(1); xrCam.cameras[0].layers.disable(2); // L
+        xrCam.cameras[1].layers.enable(2); xrCam.cameras[1].layers.disable(1); // R
+      }
+    });
+
+    // UI
+    const $ = id=>document.getElementById(id);
+    const $file=$('file'), $screenType=$('screenType'), $radius=$('radius'), $height=$('height'), $width=$('width'),
+          $arcDeg=$('arcDeg'), $mosaicEye=$('mosaicEye'), $block=$('block'), $blockVal=$('blockVal'),
+          $jitter=$('jitter'), $jitterVal=$('jitterVal'), $applyGeom=$('applyGeom'), $playBtn=$('playBtn'), $resetBtn=$('resetBtn');
+
+    $applyGeom.onclick = ()=>{
+      buildScreens({
+        type:$screenType.value,
+        radius:parseFloat($radius.value),
+        width:parseFloat($width.value),
+        height:parseFloat($height.value),
+        arcDeg:parseFloat($arcDeg.value),
+      });
+    };
+    $mosaicEye.onchange = ()=>{
+      if(!$mosaicEye || !screenLeft || !screenRight) return;
+      if($mosaicEye.value==='right'){ screenLeft.material=normalMat; screenRight.material=mosaicMat; }
+      else { screenLeft.material=mosaicMat; screenRight.material=normalMat; }
+    };
+    $block.oninput = ()=>{ $blockVal.textContent=$block.value; mosaicMat.uniforms.blockSize.value=parseFloat($block.value); };
+    $jitter.oninput = ()=>{ $jitterVal.textContent=parseFloat($jitter.value).toFixed(2); mosaicMat.uniforms.jitter.value=parseFloat($jitter.value); };
+
+    $file.onchange = async (e)=>{
+      const f = e.target.files?.[0]; if(!f) return;
+      const url = URL.createObjectURL(f);
+      await loadVideo(url);
+    };
+    $playBtn.onclick = async ()=>{
+      if(video.paused){ try{ await video.play(); }catch(e){ console.warn(e);} } else { video.pause(); }
+    };
+    $resetBtn.onclick = ()=>{
+      $screenType.value='flat'; $radius.value='3.0'; $height.value='2.0'; $width.value='4.0'; $arcDeg.value='120';
+      $mosaicEye.value='right'; $block.value='4'; $block.dispatchEvent(new Event('input'));
+      $jitter.value='0.2'; $jitter.dispatchEvent(new Event('input'));
+      buildScreens({type:'flat', radius:3.0, width:4.0, height:2.0, arcDeg:120});
+    };
+
+    function loadVideo(src){
+      return new Promise((resolve,reject)=>{
+        video.src = src;
+        video.onloadedmetadata = ()=>{
+          mosaicMat.uniforms.texSize.value.set(video.videoWidth, video.videoHeight);
+          video.play().then(resolve).catch(err=>{ console.warn('자동재생 실패:', err); resolve(); });
+        };
+        video.onerror = reject;
+      });
+    }
+
+    addEventListener('resize', ()=>{
+      renderer.setSize(innerWidth, innerHeight);
+      camera.aspect = innerWidth/innerHeight;
+      camera.updateProjectionMatrix();
+    });
+
+    renderer.setAnimationLoop(()=>{
+      if(video.readyState>=2) videoTexture.needsUpdate = true;
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
